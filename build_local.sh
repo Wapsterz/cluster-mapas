@@ -142,6 +142,12 @@ build_java() {
   "$ROOT/java/androidadio/build.sh" "$ROOT/build"
   "$ROOT/tests/gfxkeep_logic_test.sh" "$ROOT/build/ClusterMapGfxKeep.jar" >/dev/null ||
     { echo "REJECTED: tests/gfxkeep_logic_test.sh failed"; exit 1; }
+  # The wheel-zoom jar also carries the wheel keys, media tab, TEL and CAR
+  # keys (Flux-Hub, #236-#238, #249): each has a logic test against fakes.
+  for t in wheelzoom wheelkeys mediatext telkey carkey; do
+    LC_ALL=C "$ROOT/tests/${t}_logic_test.sh" "$ROOT/build/ClusterMapWheelZoom.jar" >/dev/null 2>&1 ||
+      { echo "REJECTED: tests/${t}_logic_test.sh failed"; exit 1; }
+  done
 }
 
 package() {
@@ -155,6 +161,9 @@ package() {
   cp "$ROOT/build/libdmdt_flush.so" "$D/lib/"
   mkdir -p "$D/hwcheck"
   cp "$ROOT/build/nvprobe" "$ROOT/tools/nvprobe/clip_800x480.h264" "$ROOT/tools/nvprobe/clip_800x480.expect" "$D/hwcheck/"
+  # The clip's size, so the green menu's check can tell a cut-short copy
+  # from a decoder that fails (#94: 44 of 62656 bytes reached the decoder).
+  wc -c < "$ROOT/tools/nvprobe/clip_800x480.h264" | tr -d ' ' > "$D/hwcheck/clip_800x480.size"
   mkdir -p "$D/carplay"
   cp "$ROOT/build/libcarplay_cluster.so" "$ROOT/carplay/carplay_cluster.sh" "$D/carplay/"
   cp "$ROOT/build/ClusterMapWheelZoom.jar" "$ROOT/build/ClusterMapNavAsiaZoom.jar" "$ROOT/build/ClusterMapGfxKeep.jar" "$ROOT/build/AAcoverart_hook.jar" "$D/carplay/"
@@ -212,6 +221,8 @@ package() {
   sh "$ROOT/tests/cluster_frame_test.sh" >/dev/null || { echo "REJECTED: tests/cluster_frame_test.sh failed"; exit 1; }
   cc -O1 -I "$ROOT/src" "$ROOT/tests/hd_frame_insets_test.c" -o "$ROOT/build/hd_frame_insets_test" &&
      "$ROOT/build/hd_frame_insets_test" >/dev/null || { echo "REJECTED: tests/hd_frame_insets_test.c failed"; exit 1; }
+  cc -O1 -I "$ROOT/src" "$ROOT/tests/nav_rgd_test.c" "$ROOT/src/nav_rgd.c" -o "$ROOT/build/nav_rgd_test" &&
+     "$ROOT/build/nav_rgd_test" >/dev/null || { echo "REJECTED: tests/nav_rgd_test.c failed"; exit 1; }
   bad=$(perl -ne 'if (/\r|[^\x00-\x7F]/) { print "$ARGV\n"; close ARGV }' "$D"/*.sh "$D"/scripts/*.sh "$D"/GEM/*.sh "$D"/final/*.sh "$D"/carplay/*.sh "$S"/Custom/GreenMenu/*.esd "$D"/gal_dualscreen.conf | sort -u)
   [ -z "$bad" ] || { echo "REJECTED: CR or non-ASCII in: $bad"; exit 1; }
   (cd "$D" && shasum -a 256 libgal_hook.so stream-player profile_check hwcheck/nvprobe hwcheck/clip_800x480.h264 profiles.conf lib/libdmdt_flush.so carplay/libcarplay_cluster.so carplay/ClusterMapWheelZoom.jar carplay/ClusterMapNavAsiaZoom.jar carplay/ClusterMapGfxKeep.jar carplay/AAcoverart_hook.jar > SHA256SUMS.txt)

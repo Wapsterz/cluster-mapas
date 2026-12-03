@@ -303,6 +303,120 @@ if ! : > "$WRITE_PROBE" 2>/dev/null; then
 fi
 rm -f "$WRITE_PROBE"
 
+# Before anything on the unit is written (#66): both of the unit's partitions
+# take a real write, there is room on them and on the card, and the untouched
+# supervisor config is saved on the card and on the unit. v1.2.0 saved it only
+# just before changing the config, so an install that stopped earlier (a full
+# /mnt/app) left no backup, and the uninstall then refused to run.
+not_changed()
+{
+    echo "$1" >&2
+    echo "Nothing on the unit was changed." >&2
+    exit 1
+}
+# Bytes the install puts on /mnt/app, less what it replaces there, plus the
+# largest file twice (it is staged beside the old one) and 1 MB to spare.
+APP_SIZES=
+for F in "$CARD_ROOT/libgal_hook.so":"$PRELOAD_WRITE_DIR/libgal_hook.so" \
+         "$CARD_ROOT/stream-player":"$APP_MOUNT/navigation/stream-player" \
+         "$CARD_ROOT/lib/libdmdt_flush.so":"$PRELOAD_WRITE_DIR/libdmdt_flush.so" \
+         "$CARD_ROOT/lib/libdmdt_flush.so":"$APP_MOUNT/eso/lib/libdmdt_flush.so" \
+         "$CARD_ROOT/carplay/libcarplay_cluster.so":"$PRELOAD_WRITE_DIR/libcarplay_cluster.so" \
+         "$CARD_ROOT/carplay/carplay_cluster.sh":"$PRELOAD_WRITE_DIR/carplay_cluster.sh" \
+         "$CARD_ROOT/gal_dualscreen.conf":"$PRELOAD_WRITE_DIR/gal_dualscreen.conf" \
+         "$PROFILES":"$PRELOAD_WRITE_DIR/profiles.conf" \
+         "$APP_MOUNT/eso/hmi/lsd/lsd.sh":"" ; do
+    APP_SIZES="$APP_SIZES `file_size "${F%%:*}"`:`file_size "${F#*:}"`"
+done
+for F in "$CARD_ROOT"/carplay/*.jar "$CARD_ROOT"/thirdparty/*/*.jar; do
+    [ -r "$F" ] || continue
+    APP_SIZES="$APP_SIZES `file_size "$F"`:`file_size "$APP_MOUNT/eso/hmi/lsd/jars/${F##*/}"`"
+done
+APP_NEED_KB=`echo "$APP_SIZES" | awk '{ for (i = 1; i <= NF; i++) { split($i, f, ":"); n += f[1]; o += f[2]; if (f[1] + 0 > m) m = f[1] + 0 } }
+    END { d = n - o; if (d < 0) d = 0; print int((d + m) / 1024 + 1024) }'`
+SYS_NEED_KB=`file_size "$TARGET_CONFIG" | awk '{ print int(($1 / 1024 + 1) * 3 + 64) }'`
+CARD_MOUNT=${CARD_ROOT%/*}
+APP_FREE=`free_kb "$APP_MOUNT"`
+SYS_FREE=`free_kb "$SYSTEM_MOUNT"`
+CARD_FREE=`free_kb "$CARD_MOUNT"`
+if [ -n "$APP_FREE$SYS_FREE$CARD_FREE" ]; then
+    echo "Free space: $APP_MOUNT ${APP_FREE:-?} KB (needs $APP_NEED_KB), $SYSTEM_MOUNT ${SYS_FREE:-?} KB (needs $SYS_NEED_KB), card ${CARD_FREE:-?} KB"
+else
+    echo "Free space: not known (no df on this unit); every copy is checked instead."
+fi
+if [ -n "$APP_FREE" ] && [ "$APP_FREE" -lt "$APP_NEED_KB" ]; then
+    not_changed "Not enough room on $APP_MOUNT: $APP_FREE KB free, about $APP_NEED_KB KB needed."
+fi
+if [ -n "$SYS_FREE" ] && [ "$SYS_FREE" -lt "$SYS_NEED_KB" ]; then
+    not_changed "Not enough room on $SYSTEM_MOUNT: $SYS_FREE KB free, about $SYS_NEED_KB KB needed."
+fi
+if [ -n "$CARD_FREE" ] && [ "$CARD_FREE" -lt 4096 ]; then
+    not_changed "Not enough room on the SD card: $CARD_FREE KB free, 4096 KB needed for logs and backups."
+fi
+# A real write on both partitions; a remount can succeed on one that still
+# refuses writes.
+mount -uw "$APP_MOUNT" 2>/dev/null || not_changed "Cannot remount $APP_MOUNT read-write."
+APP_WRITABLE=1
+can_write "$APP_MOUNT/eso/lib" || not_changed "$APP_MOUNT does not take a write (read-only or full)."
+mount -ur "$APP_MOUNT" 2>/dev/null || true
+APP_WRITABLE=0
+mount -uw "$SYSTEM_MOUNT" 2>/dev/null || not_changed "Cannot remount $SYSTEM_MOUNT read-write."
+SYSTEM_WRITABLE=1
+can_write "${TARGET_CONFIG%/*}" || not_changed "$SYSTEM_MOUNT does not take a write (read-only or full)."
+
+TARGET_IS_HOOKED=0
+if grep -q 'libgal_hook.so' "$TARGET_CONFIG" 2>/dev/null; then
+    TARGET_IS_HOOKED=1
+fi
+
+# The untouched supervisor config. The unit's own copy (beside the target) is
+# the truth; the card's copy is refreshed from the unit at every install,
+# because a card can have been in another car, or the unit's firmware can
+# have been updated since the card's copy was made. Rebuilding a repeat
+# install from a stale card copy would write another unit's config here.
+# Never label an already-injected file as the original.
+PERSISTENT_OK=0
+if [ -r "$PERSISTENT_BACKUP" ] && ! grep -q 'libgal_hook.so' "$PERSISTENT_BACKUP" 2>/dev/null &&
+   ! grep -q 'libcarplay_cluster.so' "$PERSISTENT_BACKUP" 2>/dev/null; then
+    PERSISTENT_OK=1
+fi
+if [ "$TARGET_IS_HOOKED" -eq 0 ] && ! grep -q 'libcarplay_cluster.so' "$TARGET_CONFIG" 2>/dev/null; then
+    cp "$TARGET_CONFIG" "$ORIGINAL" || not_changed "Could not save $ORIGINAL on the card."
+    echo "Saved untouched supervisor config: $ORIGINAL"
+elif [ "$PERSISTENT_OK" -eq 1 ]; then
+    cp "$PERSISTENT_BACKUP" "$ORIGINAL" || not_changed "Could not save $ORIGINAL on the card."
+    echo "Saved untouched supervisor config (from the unit's own copy): $ORIGINAL"
+elif [ -r "$ORIGINAL" ]; then
+    echo "NOTE: the unit has no untouched copy of its supervisor config; using the card's: $ORIGINAL"
+else
+    echo "Active config is already injected and no untouched backup is available" >&2
+    not_changed "Refusing to overwrite or mislabel the original firmware config."
+fi
+
+if grep -q 'libgal_hook.so' "$ORIGINAL" 2>/dev/null; then
+    not_changed "SD recovery copy is not untouched: $ORIGINAL"
+fi
+LD_LIBRARY_PATH="$VALIDATOR_LD_LIBRARY_PATH" "$JSONLINT" --file "$ORIGINAL" || {
+    not_changed "SD recovery copy failed jsonlint: $ORIGINAL"
+}
+
+
+# The unit's own copy, beside the config: written now, before anything else,
+# and again each time the config is untouched, so a firmware update or another
+# unit's stale copy never survives here. Uninstall restores from this file.
+if [ "$PERSISTENT_OK" -eq 0 ] || [ "$TARGET_IS_HOOKED" -eq 0 ]; then
+    if ! cp "$ORIGINAL" "$PERSISTENT_BACKUP.new" 2>/dev/null ||
+       [ "`file_size "$PERSISTENT_BACKUP.new"`" != "`file_size "$ORIGINAL"`" ] ||
+       ! mv "$PERSISTENT_BACKUP.new" "$PERSISTENT_BACKUP" 2>/dev/null; then
+        rm -f "$PERSISTENT_BACKUP.new" 2>/dev/null
+        not_changed "Could not save the unit's recovery copy: $PERSISTENT_BACKUP"
+    fi
+fi
+sync
+mount -ur "$SYSTEM_MOUNT" 2>/dev/null || true
+SYSTEM_WRITABLE=0
+echo "Saved before any change: $ORIGINAL and $PERSISTENT_BACKUP"
+
 # Stage the preload target on the internal partition before touching the
 # persistent supervisor config at all: if this fails, nothing has been
 # modified yet, matching the fail-closed pattern used throughout this
@@ -383,11 +497,21 @@ mv "$PRELOAD_SO_TEMP" "$PRELOAD_SO_REAL" || {
 }
 # Install libdmdt_flush.so interposer to PRELOAD_WRITE_DIR and /mnt/app/eso/lib
 if [ -r "$CARD_ROOT/lib/libdmdt_flush.so" ]; then
-    cp "$CARD_ROOT/lib/libdmdt_flush.so" "$PRELOAD_WRITE_DIR/libdmdt_flush.so" 2>/dev/null || true
-    chmod 755 "$PRELOAD_WRITE_DIR/libdmdt_flush.so" 2>/dev/null || true
-    cp "$CARD_ROOT/lib/libdmdt_flush.so" "$APP_MOUNT/eso/lib/libdmdt_flush.so" 2>/dev/null || true
-    chmod 755 "$APP_MOUNT/eso/lib/libdmdt_flush.so" 2>/dev/null || true
-    echo "Installed dmdt flush interposer to: $PRELOAD_WRITE_DIR/libdmdt_flush.so"
+    # Not needed for the map, so a failure is not fatal, but it is reported:
+    # v1.2.0 hid these, and the next copy then failed on a full /mnt/app (#66).
+    DMDT_OK=1
+    for DMDT_DST in "$PRELOAD_WRITE_DIR/libdmdt_flush.so" "$APP_MOUNT/eso/lib/libdmdt_flush.so"; do
+        if cp "$CARD_ROOT/lib/libdmdt_flush.so" "$DMDT_DST" 2>/dev/null &&
+           [ "`file_size "$DMDT_DST"`" = "`file_size "$CARD_ROOT/lib/libdmdt_flush.so"`" ]; then
+            chmod 755 "$DMDT_DST" 2>/dev/null || true
+        else
+            echo "WARNING: could not copy libdmdt_flush.so to $DMDT_DST" >&2
+            DMDT_OK=0
+        fi
+    done
+    if [ "$DMDT_OK" -eq 1 ]; then
+        echo "Installed dmdt flush interposer to: $PRELOAD_WRITE_DIR/libdmdt_flush.so"
+    fi
 fi
 
 # The profiles the hook matches gal against, and the script the player runs
@@ -736,6 +860,20 @@ if [ "$CONF_DECODER" = auto ]; then
         echo "WARNING: could not fill in the decoder setting; the player uses software." >&2
     fi
 fi
+# Say which decoder really runs when it is not the one asked for: on VW, Skoda
+# and SEAT the player decodes 720p and 1080p in software even with hw, unless
+# GAL_PLAYER_HW_HD=1 (hw at 720p blacked out a Skoda's centre screen, #145).
+# An owner reading "hw" in the file took it for hw (#125, #203).
+DEC_NOW=`sed -n 's/^GAL_PLAYER_DECODER=\([^ 	]*\)[ 	]*$/\1/p' "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | head -1`
+DEC_HWHD=`sed -n 's/^GAL_PLAYER_HW_HD=\([01]\)[ 	]*$/\1/p' "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
+if [ "$DEC_NOW" = hw ] && [ "$DEC_HWHD" != 1 ] && { [ "$HD720" = 1 ] || [ "$HD1080" = 1 ]; }; then
+    case "$TRAIN" in
+        *_VWG*|*_SKG*|*_SEG*)
+            if [ "$HD1080" = 1 ]; then DEC_HD=1080p; else DEC_HD=720p; fi
+            echo "Decoder: $DEC_HD is decoded in SOFTWARE on this car, although GAL_PLAYER_DECODER=hw. The unit's decoder is used for the standard 800x480 picture only (CLUSTERMAP_720P=0 and CLUSTERMAP_1080P=0 for that)."
+            ;;
+    esac
+fi
 # GAL_PLAYER_PRIORITY_CAP=auto (the shipped value): 12 on a train with the
 # "prioritycap" word, 0 (off) everywhere else. An owner's number is kept. If
 # this fails the line stays auto, which the player reads as off.
@@ -842,6 +980,12 @@ elif [ "$AIRPLAY_ALLOWED" -ne 1 ]; then
         CARPLAY_WHY="this unit has no $AIRPLAY_LIB"
     elif [ -n "$AIRPLAY_TRIAL" ]; then
         CARPLAY_WHY="this unit's CarPlay library is a different build ($AIRPLAY_NOW bytes), and CLUSTERMAP_CARPLAY_TRIAL says $AIRPLAY_TRIAL"
+    elif [ "$AIRPLAY_NOW" = 857727 ]; then
+        # Not "needs a port": the same build runs the map on a US A6/A7 (P3237,
+        # #176); an owner reading "needs a port" waited instead (#157).
+        CARPLAY_WHY="this unit's CarPlay library ($AIRPLAY_NOW bytes) is not car-tested on $TRAIN yet. It runs the CarPlay map on a US Audi A6/A7 (P3237): to try it, add CLUSTERMAP_CARPLAY_TRIAL=857727 to gal_dualscreen.conf and install again (remove the line to undo)"
+    elif [ "$AIRPLAY_NOW" = 857735 ]; then
+        CARPLAY_WHY="this unit's CarPlay library ($AIRPLAY_NOW bytes) is not car-tested on $TRAIN yet. It runs the CarPlay map on VW K3342 and Audi A6/A7 K3341/P3327, but left an Audi A4 K3346's CarPlay black (#14): CLUSTERMAP_CARPLAY_TRIAL=857735 tries it, as a test you can undo by removing the line"
     else
         CARPLAY_WHY="this unit's CarPlay library is a different build ($AIRPLAY_NOW bytes), which needs a port"
     fi
@@ -918,6 +1062,9 @@ CP_W_MM=`expr 200 \* $CP_SCALE / 100`
 CP_H_MM=`expr $CP_W_MM \* $CP_H / $CP_W`
 if [ "$CARPLAY_OK" -eq 1 ] && [ "$CP_FRAME" -gt 100 ]; then
     echo "CarPlay map: frame ${CP_W}x${CP_H} (${CP_FRAME} %), shown in the ${MAP_W}x${MAP_H} window"
+    # A larger frame costs decoding time: 160 on a SEAT 1010x376 window fell
+    # behind and the map jumped every few seconds (discussion #193).
+    echo "  (CLUSTERMAP_CARPLAY_FRAME_SCALE costs decoding time; if the map stutters or jumps, use CLUSTERMAP_CARPLAY_SCALE instead: the same smaller look, no extra decoding.)"
 elif [ "$CARPLAY_OK" -eq 1 ] && [ "$CP_SCALE" -ne 100 ]; then
     echo "CarPlay map: display declared as ${CP_W_MM}x${CP_H_MM} mm (${CP_SCALE} %) for the ${MAP_W}x${MAP_H} window"
 fi
@@ -1028,44 +1175,7 @@ mount -ur "$APP_MOUNT" 2>/dev/null || true
 APP_WRITABLE=0
 echo "Installed preload target: $PRELOAD_SO_ALIAS"
 
-TARGET_IS_HOOKED=0
-if grep -q 'libgal_hook.so' "$TARGET_CONFIG" 2>/dev/null; then
-    TARGET_IS_HOOKED=1
-fi
-
-# The untouched supervisor config. The unit's own copy (beside the target) is
-# the truth; the card's copy is refreshed from the unit at every install,
-# because a card can have been in another car, or the unit's firmware can
-# have been updated since the card's copy was made. Rebuilding a repeat
-# install from a stale card copy would write another unit's config here.
-# Never label an already-injected file as the original.
-PERSISTENT_OK=0
-if [ -r "$PERSISTENT_BACKUP" ] && ! grep -q 'libgal_hook.so' "$PERSISTENT_BACKUP" 2>/dev/null &&
-   ! grep -q 'libcarplay_cluster.so' "$PERSISTENT_BACKUP" 2>/dev/null; then
-    PERSISTENT_OK=1
-fi
-if [ "$TARGET_IS_HOOKED" -eq 0 ] && ! grep -q 'libcarplay_cluster.so' "$TARGET_CONFIG" 2>/dev/null; then
-    cp "$TARGET_CONFIG" "$ORIGINAL" || exit 1
-    echo "Saved untouched supervisor config: $ORIGINAL"
-elif [ "$PERSISTENT_OK" -eq 1 ]; then
-    cp "$PERSISTENT_BACKUP" "$ORIGINAL" || exit 1
-    echo "Saved untouched supervisor config (from the unit's own copy): $ORIGINAL"
-elif [ -r "$ORIGINAL" ]; then
-    echo "NOTE: the unit has no untouched copy of its supervisor config; using the card's: $ORIGINAL"
-else
-    echo "Active config is already injected and no untouched backup is available" >&2
-    echo "Refusing to overwrite or mislabel the original firmware config" >&2
-    exit 1
-fi
-
-if grep -q 'libgal_hook.so' "$ORIGINAL" 2>/dev/null; then
-    echo "SD recovery copy is not untouched: $ORIGINAL" >&2
-    exit 1
-fi
-LD_LIBRARY_PATH="$VALIDATOR_LD_LIBRARY_PATH" "$JSONLINT" --file "$ORIGINAL" || {
-    echo "SD recovery copy failed jsonlint: $ORIGINAL" >&2
-    exit 1
-}
+# The untouched config was saved before anything was written (above).
 
 # A repeated install is rebuilt from the first untouched backup. This avoids
 # accumulating duplicate LD_PRELOAD/environment entries.
@@ -1280,15 +1390,8 @@ mount -uw "$SYSTEM_MOUNT" 2>/dev/null || {
 }
 SYSTEM_WRITABLE=1
 cp "$TARGET_CONFIG" "$BACKUP_DIR/smartphone_integrator.json.before_enable.$$"
-# ORIGINAL is the unit's untouched config as of this install (see above):
-# written again each time, so a firmware update or another unit's stale copy
-# never survives here. Uninstall restores from this file.
-if [ "$PERSISTENT_OK" -eq 0 ] || [ "$TARGET_IS_HOOKED" -eq 0 ]; then
-    cp "$ORIGINAL" "$PERSISTENT_BACKUP" || {
-        echo "Could not create persistent recovery copy: $PERSISTENT_BACKUP" >&2
-        exit 1
-    }
-fi
+# The unit's recovery copy was written before anything else (above); check it
+# again right before the config is replaced.
 if grep -q 'libgal_hook.so' "$PERSISTENT_BACKUP" 2>/dev/null; then
     echo "Persistent recovery copy unexpectedly contains the hook: $PERSISTENT_BACKUP" >&2
     exit 1
@@ -1460,7 +1563,7 @@ else
         echo "         Android Auto (#39). If it does, remove it with the toolbox or" >&2
         echo "         this package's uninstall, or update to MHI2_ER_VWG11_K3342." >&2
     elif sh "$CARD_ROOT/lsd_jar.sh" loaded NavActiveIgnore.jar; then
-        echo "Java check: NavActiveIgnore is loaded (required)."
+        echo "Java check: NavActiveIgnore is loaded (it was already on the unit, or added above)."
         # A6/A7: the VW build there patches classes this interface lacks.
         case "$TRAIN" in
             *_AU*)
@@ -1727,34 +1830,74 @@ fi
 # stock NavAsiaModelListener (tests/navasiazoom_check.sh) that logs each
 # roller step's id and sends only the roller's (model 82137 in that lsd.jxe,
 # from a car's log) to CarPlay.
-#   CLUSTERMAP_CARPLAY_WHEEL_ZOOM=auto (default) | reverse | 0
+#   CLUSTERMAP_CARPLAY_WHEEL_ZOOM=auto (default) | 1 | reverse | 0
 #   CLUSTERMAP_CARPLAY_WHEEL_ZOOM_ID=<number> (navasiazoom only; default 82137)
+# WHEELZOOM_TRY_SIZES: lsd.jxe builds the wheelzoom jar passed
+# tests/wheelzoom_check.sh against but no car has run yet. There it goes on
+# only when the owner asks (1 or reverse), never with auto: K3341's
+# (44051746, GavinPlusPlus #156, 2026-11-25).
+WHEELZOOM_TRY_SIZES=44051746
 WHEELZOOM_REVERSE=$PRELOAD_WRITE_DIR/wheel_zoom_reverse
 WHEELZOOM_ID_FILE=$PRELOAD_WRITE_DIR/wheel_zoom_id
+# CLUSTERMAP_WHEEL_KEYS (0 | log | remap, with _NEXT / _PREV model ids): the
+# wheel-zoom jar also carries WheelKeys, which reads these lines from the
+# unit's copy of gal_dualscreen.conf whenever it changes, so the green menu's
+# ClusterMapWheelKeys switches count at once. Read here only to report them.
+WK=`sed -n 's/^CLUSTERMAP_WHEEL_KEYS=\([a-z0-9]*\)[ 	]*$/\1/p' \
+    "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
+case "$WK" in
+    remap|log) ;;
+    ''|0|off) WK= ;;   # off by default until a second car confirms it
+    *) echo "Wheel keys: CLUSTERMAP_WHEEL_KEYS=$WK not understood (0, log or remap); off"
+       WK= ;;
+esac
+WK_NEXT=`sed -n 's/^CLUSTERMAP_WHEEL_KEYS_NEXT=\([0-9]*\)[ 	]*$/\1/p' \
+    "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
+WK_PREV=`sed -n 's/^CLUSTERMAP_WHEEL_KEYS_PREV=\([0-9]*\)[ 	]*$/\1/p' \
+    "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
+WK_NEXT=${WK_NEXT:-140001}
+WK_PREV=${WK_PREV:-40961}
 WZ=`sed -n 's/^CLUSTERMAP_CARPLAY_WHEEL_ZOOM=\([a-z0-9]*\)[ 	]*$/\1/p' \
     "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
+WZ_ASKED=0
 case "$WZ" in
-    ''|auto|1) WZ=auto ;;
-    reverse|0) ;;
-    *) echo "CarPlay map: CLUSTERMAP_CARPLAY_WHEEL_ZOOM=$WZ not understood (auto, reverse or 0); using auto"
+    ''|auto) WZ=auto ;;
+    1|on) WZ=auto WZ_ASKED=1 ;;
+    reverse) WZ_ASKED=1 ;;
+    0) ;;
+    *) echo "CarPlay map: CLUSTERMAP_CARPLAY_WHEEL_ZOOM=$WZ not understood (auto, 1, reverse or 0); using auto"
        WZ=auto ;;
 esac
 WZ_ID=`sed -n 's/^CLUSTERMAP_CARPLAY_WHEEL_ZOOM_ID=\([0-9]*\)[ 	]*$/\1/p' \
     "$PRELOAD_WRITE_DIR/gal_dualscreen.conf" 2>/dev/null | tail -1`
 WZ_LSD=`file_size /ifs/lsd.jxe`
 WZ_NAME=
+WZ_TRY_NOTE=
 if train_has "$PROFILES" "$TRAIN" wheelzoom; then
     WZ_NAME=wheelzoom WHEELZOOM_JAR=ClusterMapWheelZoom.jar WHEELZOOM_LSD_SIZE=44688282
     WZ_ID=   # the roller id is for navasiazoom only
 elif train_has "$PROFILES" "$TRAIN" navasiazoom; then
     WZ_NAME=navasiazoom WHEELZOOM_JAR=ClusterMapNavAsiaZoom.jar WHEELZOOM_LSD_SIZE=43229093
     WZ_ID=${WZ_ID:-82137}
+else
+    for WZ_TRY in $WHEELZOOM_TRY_SIZES; do
+        if [ "$WZ_LSD" = "$WZ_TRY" ]; then
+            if [ "$WZ_ASKED" = 1 ]; then
+                WZ_NAME=wheelzoom WHEELZOOM_JAR=ClusterMapWheelZoom.jar WHEELZOOM_LSD_SIZE=$WZ_TRY
+                WZ_ID=
+            else
+                WZ_TRY_NOTE="checked against this unit's interface but not yet car-tested; CLUSTERMAP_CARPLAY_WHEEL_ZOOM=1 (or reverse) in gal_dualscreen.conf to try it"
+            fi
+        fi
+    done
 fi
 WZ_WHY=
 if [ "$WZ" = 0 ]; then
     WZ_WHY="turned off (CLUSTERMAP_CARPLAY_WHEEL_ZOOM=0)"
 elif [ "$CARPLAY_OK" -ne 1 ]; then
     WZ_WHY="the CarPlay map is not installed"
+elif [ -z "$WZ_NAME" ] && [ -n "$WZ_TRY_NOTE" ]; then
+    WZ_WHY=$WZ_TRY_NOTE
 elif [ -z "$WZ_NAME" ]; then
     WZ_WHY="not made for $TRAIN"
 elif [ "$WZ_LSD" != "$WHEELZOOM_LSD_SIZE" ]; then
@@ -1790,6 +1933,22 @@ if [ -z "$WZ_WHY" ]; then
             mount -ur /mnt/app 2>/dev/null || true
         fi
         echo "CarPlay map: steering-wheel zoom on${WZ:+ ($WZ)}${WZ_ID:+, roller id $WZ_ID}: the roller zooms the CarPlay map while it is on the cockpit."
+        if [ "$WZ_NAME" = wheelzoom ] && [ "$WK" = remap ]; then
+            echo "Wheel keys: remap: next track button ${WK_NEXT}, previous track button $WK_PREV (0 = stock; log: /tmp/clustermap-wheelkeys.log). A double tap gives a key its own job back. Green menu > ClusterMap > ClusterMapWheelKeys switches them."
+        elif [ "$WZ_NAME" = wheelzoom ] && [ "$WK" = log ]; then
+            echo "Wheel keys: log only: presses go to /tmp/clustermap-wheelkeys.log and on to the car unchanged."
+        elif [ "$WZ_NAME" = wheelzoom ]; then
+            echo "Wheel keys: off (the default; green menu > ClusterMap > ClusterMapWheelKeys > 2, or CLUSTERMAP_WHEEL_KEYS=remap, turns them on)."
+        elif [ -n "$WK" ]; then
+            echo "Wheel keys: not installed, they need the steering-wheel zoom jar (wheelzoom), not $WZ_NAME."
+        fi
+        if [ "$WZ_NAME" = wheelzoom ]; then
+            # Read by the jar itself (MediaText, TelKey, CarKey); these lines only say
+            # where they are switched on.
+            echo "Cockpit media tab: off by default; green menu > ClusterMap > ClusterMapMediaText switches on the track title in the tab, rows without Track:/Artist:/Album: and the hidden Apple CarPlay line, together (2) or one by one."
+            echo "TEL key: off by default; green menu > ClusterMap > ClusterMapTelKey (6: all on) makes TEL open the phone's screen while CarPlay or Android Auto is connected, and light up."
+            echo "CAR key: off by default; green menu > ClusterMap > ClusterMapCarKey (2: on) makes holding CAR raise or lower a car with air suspension (lift mode)."
+        fi
     else
         echo "WARNING: could not add $WHEELZOOM_JAR; lsd.sh is unchanged. The roller zooms the stock map only." >&2
     fi

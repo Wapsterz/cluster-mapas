@@ -29,10 +29,11 @@ if [ "$NOW" != "$WANT" ]; then
     bad "/fs/sda0 mentions differ from tests/sda0.allow (#109). Now:"
     echo "$NOW"
 fi
-# The menu file keeps /fs/sda0 only because every menu script rewrites it to
-# the card it ran from (common.sh); that call has to stay.
-grep -q '^menu_follow_card$' greenmenu/GEM/common.sh ||
-    bad "greenmenu/GEM/common.sh no longer calls menu_follow_card (#109)"
+# The menu file keeps /fs/sda0 only because a successful install rewrites it
+# to the card it ran from (install.sh refresh_menu, since rule 14 common.sh
+# no longer does it on load); that call has to stay.
+awk '/^refresh_menu\(\)/,/^}/' greenmenu/GEM/install.sh | grep -q '^[ 	]*menu_follow_card$' ||
+    bad "install.sh refresh_menu no longer calls menu_follow_card (#109)"
 
 # 3. v1.2.0: the installer runs under set -eu on the unit. A test harness
 #    without it let a release through that stopped on an unset variable.
@@ -51,8 +52,8 @@ done
 for t in `grep '^train ' config/profiles.conf | grep ' hd1080' | awk '{print $2}'`; do
     grep -qx "$t" tests/hwdecode.allow || bad "$t has hd1080 without a car-tested hwdecode"
 done
-[ "`grep '^train ' config/profiles.conf | grep -c ' hd1080'`" = 1 ] ||
-    bad "a train gained or lost the hd1080 word: it needs car tests (P5089 only so far)"
+[ "`grep '^train ' config/profiles.conf | grep ' hd1080' | awk '{print $2}' | sort | tr '\n' ' '`" = "MHI2_ER_AU37x_P4203 MHI2_ER_AU37x_P5089 MHI2_ER_AU37x_P5153 " ] ||
+    bad "a train gained or lost the hd1080 word: it needs car tests (P5089 #125, P5153 #155, P4203 hadar20 by email so far)"
 for k in CLUSTERMAP_720P CLUSTERMAP_ADD_NAVIGNORE GAL_FIX_STREAM_TIMING GAL_PLAYER_STATS; do
     v=`sed -n "s/^$k=\(.*\)$/\1/p" config/gal_dualscreen.conf | tail -1`
     [ -z "$v" ] || [ "$v" = 0 ] || bad "config/gal_dualscreen.conf ships $k=$v; it has to ship 0"
@@ -136,6 +137,88 @@ grep -n 'bin/apps/dmdt' scripts/collect_logs.sh | grep -v '^[0-9]*:[ \t]*#' | gr
     bad "collect_logs.sh runs dmdt outside dmdt_q (no time limit)"
 grep -q 'limited dmdt_\$c [0-9]* dmdt_q' scripts/collect_logs.sh ||
     bad "collect_logs.sh: dmdt queries are not under the time limit"
+
+# 9. 2026-11-26: the splash put GL_UNPACK_ALIGNMENT back to 4, and CarPlay
+#    pictures whose rows are not a multiple of 4 bytes (1212 or 1010 wide)
+#    were read sheared, their colour off the map (#201). The player's planes
+#    are tightly packed: the alignment must only ever be 1.
+grep -n 'GL_UNPACK_ALIGNMENT' player/*.cc player/*.h | grep -v 'GL_UNPACK_ALIGNMENT, 1)' | grep -q . &&
+    bad "player sets GL_UNPACK_ALIGNMENT to something other than 1 (#201)"
+
+# 10. 2026-11-26: insets per cockpit view (#183) are opt-in. Shipped active,
+#     the A3's view insets would replace every car's.
+grep -q '^GAL_SECONDARY_\(LARGE_INSETS\|SPORT_INSETS\|DEFAULT_VIEW\)=' config/gal_dualscreen.conf &&
+    bad "config/gal_dualscreen.conf ships an active per-view insets line (opt-in, #183)"
+
+# 11. 2026-11-29: the HD recovery's smaller frame lasted until the next
+#     install, and the green menu's 1080p said "already on" (#169, #94). The
+#     player removes it once used, never on a boot that failed (the step is
+#     for the next one), and the green menu's frame entries clear it.
+grep -q '^    hd_step_consume();' player/opengl_gpu.cc ||
+    bad "the player no longer removes hd_step after one boot (#169)"
+awk '/^static void hd_step_consume/,/^}/' player/opengl_gpu.cc | grep -q 'access(HD_FAILED_MARKER' ||
+    bad "hd_step_consume would remove a step saved on this boot (#169)"
+grep -q 'rm -f "$PRELOAD_WRITE_DIR/hd_step"' scripts/full_frame.sh ||
+    bad "full_frame.sh no longer clears hd_step (#169)"
+grep -q '^region[0-9]* = "Korea"' tools/make_metainfo.py ||
+    bad "metainfo2.txt lost the Korea region (#164)"
+
+# 12. 2026-12-01: /tmp is the unit's RAM. Every log the package writes there
+#     must start over past a cap; a new one is listed here with how it is
+#     capped, or this fails.
+LOGS_CAPPED="clustermap-carkey.log clustermap-telkey.log clustermap-mediatext.log clustermap-wheelkeys.log gal_dualscreen.log stream-player.log clustermap-gfxstate.log clustermap-wheelzoom.log aacoverart.log carplay_cluster.log stream-player-carplay.log"
+for L in `grep -rhoE '/tmp/[A-Za-z0-9_.-]+\.log' src carplay java player scripts greenmenu 2>/dev/null | sed 's|.*/||' | sort -u`; do
+    case " $LOGS_CAPPED altscreen111.log VCAndroidAuto.log " in
+        *" $L "*) ;;
+        *) bad "/tmp/$L has no size cap listed in regression_guards.sh (#66 review)" ;;
+    esac
+done
+grep -q 'GAL_HOOK_LOG_MAX_MB_DEFAULT' src/gal_hook.c || bad "the hook log lost its cap"
+grep -q 'PLAYER_LOG_MAX_BYTES' src/vc_player_mgr.c || bad "the player log lost its cap"
+grep -q 'O_TRUNC : O_APPEND' carplay/carplay_launcher.c || bad "carplay_cluster.log lost its cap"
+grep -q -- '-gt 1048576' carplay/carplay_cluster.sh || bad "stream-player-carplay.log lost its cap"
+[ `grep -rl 'capped.length() > 65536L' java/androidadio/src | wc -l` -ge 4 ] || bad "aacoverart.log lost its cap in a writer"
+grep -q 'LOG_MAX = ' java/gfxkeep/src/local/clustermap/GfxKeep.java || bad "clustermap-gfxstate.log lost its cap"
+for J in WheelZoom CarKey TelKey MediaText WheelKeys; do grep -q "LOG_MAX = " java/wheelzoom/src/local/clustermap/$J.java || bad "$J log lost its cap"; done
+#grep -q 'LOG_MAX = ' java/wheelzoom/src/local/clustermap/WheelZoom.java || bad "clustermap-wheelzoom.log lost its cap"
+
+# 13. 2026-12-01: the untouched config is saved before the first write to the
+#     unit, and the install checks writes and room first (#66).
+awk '/Saved before any change/ { s = NR } /^mount -uw "\$APP_MOUNT" 2>\/dev\/null \|\| \{/ { if (!a) a = NR } END { exit (s && a && s < a) ? 0 : 1 }' scripts/enable_hook.sh ||
+    bad "enable_hook.sh writes to /mnt/app before saving the untouched config (#66)"
+grep -q 'CONFIG_HOOKED' scripts/disable_hook.sh || bad "disable_hook.sh needs a backup even when the config was never changed (#66)"
+
+# 14. 2026-12-01, a rule (owner, after #66 and five merged pull requests):
+#     nothing is written to the unit before the file-system checks and the
+#     backup. Before "Saved before any change", enable_hook.sh may only write
+#     the card's logs/backups, test writes, remount, and save the backups.
+#     common.sh writes nothing when it is loaded; install.sh writes nothing
+#     before it starts enable_hook.sh (its writes are in functions run after).
+#     The ONLY exception: the menu screen cluster-map.esd, which the SD
+#     update itself copies into /mnt/app/eso/hmi/engdefs/ before our scripts
+#     run (owner: otherwise a catch-22 that could leave a unit with no menu
+#     to uninstall from). The update may copy nothing else to the unit.
+WRITE_RE='(^|[;&|({ ]|then |do |else |! )(cp|mv|rm|mkdir|chmod|ln|touch|tee|dd)[ ]|mount -uw|[^0-9&]>>? *"?[$/]'
+awk '/Saved before any change/ { exit } !/^[ \t]*#/' scripts/enable_hook.sh | grep -E "$WRITE_RE" |
+    grep -vE 'ORIGINAL|PERSISTENT_BACKUP|BACKUP_DIR|LOG_DIR|WRITE_PROBE|CW_PROBE|SYSTEM_TEMP|mount -u[rw] "\$(APP|SYSTEM)_MOUNT"|>&2|/dev/null *(\|\||$)' |
+    sed 's/^/    /' > /tmp/guard14.txt
+[ -s /tmp/guard14.txt ] && { cat /tmp/guard14.txt; bad "enable_hook.sh writes before the checks and the backup (rule 14)"; }
+awk '/^[A-Za-z_]+\(\)/ { f = 1 } f && /^}/ { f = 0; next } !f && !/^[ \t]*#/' greenmenu/GEM/common.sh | grep -E "$WRITE_RE|^[ \t]*menu_follow_card[ \t]*$" | grep -vE '/dev/null *$|>&2' | grep -q . &&
+    bad "greenmenu/GEM/common.sh writes when it is loaded (rule 14)"
+awk '/^[A-Za-z_]+\(\)/ { f = 1 } f && /^}/ { f = 0; next } /enable_hook\.sh"/ { exit } !f && !/^[ \t]*#/' greenmenu/GEM/install.sh | grep -E "$WRITE_RE" | grep -vE '/dev/null *$|>&2' | grep -q . &&
+    bad "greenmenu/GEM/install.sh writes before enable_hook.sh (rule 14)"
+rm -f /tmp/guard14.txt
+grep '^Destination = ' tools/make_metainfo.py | grep -v '^Destination = "/net/mmx/mnt/app/eso/hmi/engdefs/cluster-map.esd"$' | grep -q . &&
+    bad "the SD update copies something other than the menu screen to the unit (rule 14 allows only cluster-map.esd)"
+[ `grep -c '^Destination = ' tools/make_metainfo.py` -eq 1 ] ||
+    bad "the SD update must copy exactly one file, the menu screen (rule 14)"
+
+# 15. 2026-12-01: replies link to docs anchors (FAQ, Features). An anchor that
+#     is renamed or removed breaks every link already posted: keep the old id
+#     beside the new one. docs/anchors.txt lists every anchor ever published.
+for A in `cat docs/anchors.txt`; do
+    grep -q "id=\"$A\"" docs/*.md || bad "docs anchor $A is gone; posted links break (keep it as an alias)"
+done
 
 [ $FAIL = 0 ] && echo "regression guards ok"
 exit $FAIL

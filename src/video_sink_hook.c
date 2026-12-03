@@ -12,6 +12,7 @@
 #include "focus_ctl.h"
 #include "firmware_profiles.h"
 #include "nav_translate.h"
+#include "nav_rgd.h"
 #include "video_insets_payload.h"
 
 #include <dlfcn.h>
@@ -190,6 +191,71 @@ static unsigned long g_channel_seen[256];
 static unsigned short g_channel_last_id[256];
 static unsigned char g_channel_traced[256];
 static char g_service_class[256][40];
+
+/*
+ * Android Auto turn guidance for the Audi HUD and cluster (#215,
+ * src/nav_rgd.c): every NavigationStatus message, as the receiver gets it,
+ * rewrites /tmp/clustermap-rgd.state for the cockpit's Java reader. So the
+ * file's age is the phone's: it stops changing when the phone does.
+ * GAL_NAV_RGD_STATE=1 turns it on; off by default.
+ *
+ * The CarPlay side writes the same file, so this only ever deletes a file
+ * it wrote itself: at the start of the next Android Auto session, and when
+ * gal exits.
+ */
+static nav_rgd g_rgd;
+static int g_rgd_enabled = -1;
+static int g_rgd_wrote;
+
+static int rgd_enabled(void)
+{
+    if (g_rgd_enabled < 0) {
+        const char *v = getenv("GAL_NAV_RGD_STATE");
+        g_rgd_enabled = (v != NULL && strcmp(v, "1") == 0) ? 1 : 0;
+        nav_rgd_reset(&g_rgd);
+        gal_hook_logf("event=nav.rgd enabled=%d path=%s", g_rgd_enabled, NAV_RGD_PATH);
+    }
+    return g_rgd_enabled;
+}
+
+static void rgd_forget(const char *why)
+{
+    nav_rgd_reset(&g_rgd);
+    if (!g_rgd_wrote) return;
+    g_rgd_wrote = 0;
+    gal_hook_logf("event=nav.rgd action=remove why=%s result=%d", why,
+                  nav_rgd_remove(NAV_RGD_PATH));
+}
+
+static void rgd_message(const unsigned char *m, unsigned n)
+{
+    static unsigned long changes, failures;
+    char text[2048];   /* the reader reads at most this much */
+    unsigned len;
+    int changed;
+    if (!rgd_enabled()) return;
+    changed = nav_rgd_feed(&g_rgd, m, n);
+    if (changed < 0) return;
+    len = nav_rgd_format(&g_rgd, text, sizeof text);
+    if (len >= sizeof text) return;
+    if (nav_rgd_write(NAV_RGD_PATH, text, len) != 0) {
+        if (++failures <= 5ul) gal_hook_logf("event=nav.rgd action=write result=failed n=%lu", failures);
+        return;
+    }
+    g_rgd_wrote = 1;
+    /* Every change for the first drives, then quiet: the log lives in RAM. */
+    if (changed && ++changes <= 300ul)
+        gal_hook_logf("event=nav.rgd seq=%u active=%d route_state=%d maneuver_type=%d angle=%d/%d side=%d dist=%u/%d road_len=%u",
+                      g_rgd.seq, g_rgd.active, g_rgd.route_state, g_rgd.maneuver_type,
+                      g_rgd.turn_angle, g_rgd.angle_present, g_rgd.driving_side,
+                      g_rgd.dist_m, g_rgd.dist_present, (unsigned)strlen(g_rgd.road));
+}
+
+void gal_nav_rgd_exit(void)
+{
+    rgd_forget("gal_exit");
+}
+
 typedef void (*unexpected_fn)(void *, unsigned char);
 static unexpected_fn g_send_unexpected;
 static unsigned long g_unexpected_total;
@@ -1076,6 +1142,8 @@ int _ZN11GalReceiver15registerServiceEP20ProtocolEndpointBase(void *receiver,
         (void)snprintf(g_service_class[id & 0xffu], sizeof g_service_class[0], "%s", name);
         gal_hook_logf("event=service.class service=%u vtable=0x%08x class=%s result=%d",
                       id, (unsigned)vt, name, result);
+        /* A new session: the last one's route is over. */
+        if (strstr(name, "NavigationStatus") != NULL) rgd_forget("new_session");
     }
     if (primary) {
         g_primary_sink = endpoint;
@@ -2624,6 +2692,7 @@ void _ZN10Controller18sendVersionRequestEv(void *receiver)
  * video channel streaming frames cannot flood the log.
  */
 static void input_inject_poll(void *router);
+static void view_switch_poll(void);
 static void cluster_input_message(void *router, unsigned char channel, const void *buffer);
 static void hex_preview(const unsigned char *p, unsigned n, char *out, size_t out_len);
 
@@ -2633,6 +2702,7 @@ void _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(
     unsigned long count;
 
     input_inject_poll(router);
+    if (gal_hook_views_enabled()) view_switch_poll();
 
     (void)resolve_symbol("_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE",
                          (void **)&g_route_message);
@@ -2705,6 +2775,17 @@ void _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(
                               nb, logged[slot], hex);
             }
         }
+    }
+    /*
+     * The status for the Audi HUD and cluster (GAL_NAV_RGD_STATE, see
+     * rgd_message) as the phone sent it: the translation below turns 1.7's
+     * REROUTING into ACTIVE, and the HUD file says "rerouting" (route_state 5).
+     */
+    if (g_rgd_enabled != 0 && g_channel_last_id[channel] == 0x8003u &&
+        strstr(g_service_class[channel], "NavigationStatus") != NULL) {
+        unsigned nb = 0u;
+        const unsigned char *m = (const unsigned char *)iobuffer_bytes(buffer, &nb);
+        if (m != NULL) rgd_message(m, nb);
     }
     /*
      * ...and translated into the old pair, so they are no longer lost
@@ -2834,6 +2915,19 @@ void _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(
                           g_secondary_focus_mode,
                           g_channel_seen[(g_secondary_service_id + 1u) & 0xffu]);
         }
+    }
+    /*
+     * The turn and distance, after any translation above, for the Audi HUD
+     * and cluster (the status went before the translation). Before the
+     * hiding below, so the HUD still hears of the route when the Java side
+     * does not.
+     */
+    if (g_rgd_enabled != 0 &&
+        (g_channel_last_id[channel] == 0x8004u || g_channel_last_id[channel] == 0x8005u) &&
+        strstr(g_service_class[channel], "NavigationStatus") != NULL) {
+        unsigned nb = 0u;
+        const unsigned char *m = (const unsigned char *)iobuffer_bytes(buffer, &nb);
+        if (m != NULL) rgd_message(m, nb);
     }
     /*
      * GAL_FIX_HIDE_NAV_STATUS (default off). 0x8003 NavigationStatus on the
@@ -3314,4 +3408,73 @@ int _ZN13MessageRouter20handleChannelOpenReqEhRK18ChannelOpenRequest(
                   rc == -4 ? "no_endpoint_or_bad_service_id" :
                   rc == -254 ? "endpoint_refused" : "other");
     return rc;
+}
+
+/* ---------------- Insets per cockpit view (#183, opt-in) ---------------- */
+
+/*
+ * A new UiConfig for the cluster's video channel: message 0x8009 carrying
+ * the UiConfig fields on their own (tag 0x0a instead of the 0x5a it has
+ * inside the video config). Car-tested by kashavsehra on an A3 8V (#183):
+ * the phone redraws with the new safe area while it streams. Sent under the
+ * same guard as the frame acks, so not into a session that is gone (#184).
+ */
+int gal_video_send_ui_config(unsigned top, unsigned bottom, unsigned left,
+                             unsigned right, unsigned ui_theme)
+{
+    unsigned char pkt[128];
+    unsigned char out[130];
+    size_t len, i;
+    void *router;
+
+    (void)resolve_symbol("_ZN13MessageRouter13queueOutgoingEhPvj", (void **)&g_queue_outgoing);
+    if (g_queue_outgoing == NULL || g_secondary_sink == NULL) return -1;
+    len = gal_build_insets_payload(pkt, sizeof pkt, top, bottom, left, right, ui_theme);
+    if (len == 0u || len + 2u > sizeof out) {
+        gal_hook_logf("event=views.send result=fail reason=bad_payload");
+        return -1;
+    }
+    pkt[0] = 0x0a;
+    out[0] = 0x80;
+    out[1] = 0x09;
+    for (i = 0u; i < len; ++i) out[i + 2u] = pkt[i];
+    fc_write_lock();
+    router = (void *)(uintptr_t)load_u32(g_secondary_sink, 0x08u);
+    if (router == NULL || !ack_session_alive(g_secondary_sink)) {
+        fc_write_unlock();
+        gal_hook_logf("event=views.send result=fail reason=no_session");
+        return -1;
+    }
+    g_queue_outgoing(router, (unsigned char)g_secondary_service_id, out, (unsigned)(len + 2u));
+    fc_write_unlock();
+    return 0;
+}
+
+/*
+ * Reads /tmp/gal_view at most every 200 ms, only with the views on
+ * (gal_hook_views_enabled; the caller checks first, so a car without them
+ * never touches the file). The file is removed once read.
+ */
+static void view_switch_poll(void)
+{
+    static unsigned long last_ms;
+    struct timespec ts;
+    unsigned long now_ms;
+    char buf[64];
+    size_t n;
+    FILE *f;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    now_ms = (unsigned long)ts.tv_sec * 1000ul + (unsigned long)ts.tv_nsec / 1000000ul;
+    if (last_ms != 0ul && now_ms - last_ms < 200ul) return;
+    last_ms = now_ms;
+    if (access("/tmp/gal_view", F_OK) != 0) return;
+    f = fopen("/tmp/gal_view", "r");
+    if (f == NULL) return;
+    if (fgets(buf, sizeof buf, f) == NULL) buf[0] = 0;
+    fclose(f);
+    unlink("/tmp/gal_view");
+    n = strlen(buf);
+    while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) buf[--n] = 0;
+    (void)gal_hook_view_command(buf);
 }
