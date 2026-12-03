@@ -80,6 +80,26 @@ them on the unit. From v1.2.6 these are treated as settled. Releases from
 v1.2.1 to v1.2.6 changed car lists, per-car options, installer edge cases and
 diagnostics.
 
+**Rule: check, then back up, then write.** No script writes anything to the
+unit (`/mnt/app`, `/mnt/system`) until both partitions have taken a test
+write, there is room on them and on the card, and the untouched config is
+saved on the card and on the unit. A failure before that point leaves the
+unit as it was and says "Nothing on the unit was changed." The uninstall
+never removes a file the config still loads.
+
+**The only exception: the menu screen** (`cluster-map.esd` in
+`/mnt/app/eso/hmi/engdefs/`). The SD update copies it before any of our
+scripts run (it is the update's only module), so nothing can be checked
+first. It stays that way on purpose: it is our own small file, nothing of
+the car's, and it is how an owner reaches Save logs and Uninstall. Without
+it a unit could be left with no way to uninstall from the menu. A failed
+install keeps it for that reason. The uninstall removes it in every state,
+a failed restore included (logs then come from the card, `COLLECT.txt`).
+No other write may come before the checks and the backup. This holds for every change and
+every pull request: regression guard 14 refuses a build or pull request
+that writes earlier, and the unit simulator checks each state an install can
+leave behind (#66).
+
 **What is settled**
 
 | Part | Files |
@@ -118,6 +138,14 @@ And every such change:
 
 A pull request tested on one car is taken as an opt-in setting, not as a new
 default.
+
+Every pull request runs **Unit script checks** (`.github/workflows/lint.yml`):
+commands some units lack (`tools/check_scripts.py`), shell shapes the unit's
+pdksh treats differently (`tools/unit_shell_lint.py`), and the regression
+guards, including the one that wants a size cap on every log written to
+`/tmp` (the unit's RAM). The same checks run in `./build_local.sh`; to run
+them alone, copy `scripts greenmenu carplay swdl` into an empty folder and
+run the two tools on it, then `sh tests/regression_guards.sh`.
 
 **Faults that reached a release, and what guards them now**
 
@@ -295,6 +323,23 @@ are this receiver's own `k*FieldNumber` symbols. Host test:
 
 ```sh
 cc -I src tests/nav_translate_test.c src/nav_translate.c -o /tmp/navtest && /tmp/navtest
+```
+
+For the Audi HUD and cluster (#215), `src/nav_rgd.c` turns the same messages
+(the turn and distance after translation, the status before it, so that
+rerouting survives) into `/tmp/clustermap-rgd.state`, the key=value file the
+cockpit-side bridge reads (#179): iAP2 `ManeuverType`, exit angle, driving side,
+distance and road, with `writer=android_auto`. It is off unless
+`GAL_NAV_RGD_STATE=1`. The units' `/tmp` is QNX shared memory with no `rename()`,
+so, like the CarPlay proxy, the hook rewrites the file in place with one
+`write()`. The last line is `end=<seq>`, so a reader can drop a read that caught a
+rewrite half done. The test checks that a file cut at any byte, or an old
+file's start with a new one's end, never passes that check. It is rewritten on every
+navigation message (so its age is the phone's), and deleted at the next session
+and when gal exits, only if the hook wrote it. Host test:
+
+```sh
+cc -I src tests/nav_rgd_test.c src/nav_rgd.c -o /tmp/rgdtest && /tmp/rgdtest
 ```
 
 Lanes and the distance and time to the destination are decoded by kombibridge

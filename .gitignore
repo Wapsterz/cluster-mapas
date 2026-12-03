@@ -29,5 +29,5 @@ build/
 dist/
 __pycache__/
 
-# The nvprobe test clip is a build input (build_local.sh packages it)
+# The hardware-check test clip ships in every package (#94): track it.
 !tools/nvprobe/clip_800x480.h264
